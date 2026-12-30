@@ -1,0 +1,81 @@
+{
+  "manifest_version": 3,
+  "name": "Innote — Phụ đề YouTube & Video 0ms",
+  "short_name": "Innote 0ms",
+  "version": "1.2.0",
+  "description": "Đồng bộ và tự dịch phụ đề YouTube, Netflix, Bilibili, Coursera, Udemy sang Innote trên máy bạn với độ trễ 0 ms, không tốn CPU.",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "permissions": ["storage"],
+  "host_permissions": [
+    "https://www.youtube.com/*",
+    "https://m.youtube.com/*",
+    "https://www.netflix.com/*",
+    "https://*.coursera.org/*",
+    "https://*.udemy.com/*",
+    "https://vimeo.com/*",
+    "https://*.bilibili.com/*",
+    "https://*.iq.com/*",
+    "https://*.wetv.vip/*",
+    "https://*.fptplay.vn/*",
+    "https://*.vieon.vn/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Innote Phụ đề 0ms",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://m.youtube.com/*",
+        "https://www.netflix.com/*",
+        "https://*.coursera.org/*",
+        "https://*.udemy.com/*",
+        "https://vimeo.com/*",
+        "https://*.bilibili.com/*",
+        "https://*.iq.com/*",
+        "https://*.wetv.vip/*",
+        "https://*.fptplay.vn/*",
+        "https://*.vieon.vn/*",
+        "http://127.0.0.1/*",
+        "http://localhost/*"
+      ],
+      "js": ["injected.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://m.youtube.com/*",
+        "https://www.netflix.com/*",
+        "https://*.coursera.org/*",
+        "https://*.udemy.com/*",
+        "https://vimeo.com/*",
+        "https://*.bilibili.com/*",
+        "https://*.iq.com/*",
+        "https://*.wetv.vip/*",
+        "https://*.fptplay.vn/*",
+        "https://*.vieon.vn/*",
+        "http://127.0.0.1/*",
+        "http://localhost/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

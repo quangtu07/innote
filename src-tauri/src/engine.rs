@@ -111,7 +111,7 @@ pub fn worker(model: &str) -> Result<()> {
             let mut out = vec![];
             for (start, end) in windows {
                 let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-                params.set_n_threads(4);
+                params.set_n_threads(crate::cpu::background_threads() as i32);
                 params.set_translate(false);
                 params.set_language(if job.language == "auto" {
                     None
@@ -207,11 +207,7 @@ mod tests {
 pub fn transcribe_file(model: &Path, path: &Path, language: &str) -> Result<WorkerResult> {
     let mut command = std::process::Command::new(std::env::current_exe()?);
     command.arg("--asr-worker").arg(model);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000 | 0x00004000);
-    }
+    crate::cpu::configure_worker(&mut command, true);
     let mut child = command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())

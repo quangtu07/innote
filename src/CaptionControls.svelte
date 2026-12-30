@@ -56,7 +56,7 @@
     </label>
     <label class="caption-bilingual-control"><input type="checkbox" aria-label="Song ngữ" checked={style.showOriginal} onchange={(e) => { style={...style,showOriginal:e.currentTarget.checked}; void save(); }} /> Song ngữ</label>
   </div>
-  {#if style.showOriginal}<p>Khi bật Dịch sang, song ngữ chờ đủ một cặp gốc/dịch đã hoàn tất rồi hiện cả hai dòng cùng lúc. Có thể trễ hơn chế độ chỉ hiện bản dịch. Chỉ chép lời gốc vẫn cập nhật ngay.</p>{/if}
+  {#if style.showOriginal}<p>Song ngữ hiển thị cả lời gốc và bản dịch ngay khi có đủ hai dòng của cùng một lượt nói (độ trễ thấp). Chỉ chép lời gốc luôn cập nhật tức thì.</p>{/if}
   <div class="caption-background-fields">
     <label>Màu nền hộp phụ đề
       <input aria-label="Màu nền hộp phụ đề" type="color" disabled={style.transparent} value={style.backgroundColor} oninput={(e) => { style={...style,backgroundColor:e.currentTarget.value}; void save(); }} />

@@ -51,16 +51,9 @@ impl StreamWorker {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         if file {
-            command
-                .arg("file-correction")
-                .env("OPENBLAS_NUM_THREADS", "1")
-                .env("OMP_NUM_THREADS", "1");
+            command.arg("file-correction");
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000 | 0x00004000);
-        }
+        crate::cpu::configure_worker(&mut command, file);
         let mut child = command
             .spawn()
             .context("Không khởi động được Model local streaming")?;
@@ -248,6 +241,7 @@ pub async fn run<F: FnMut(CaptionText)>(
         false,
         "Đang nạp Model local streaming trên máy; không dùng API…",
     );
+    let is_gguf = model.extension().is_some_and(|s| s == "gguf");
     let quality = opts.speech_quality;
     let mut worker =
         tokio::task::spawn_blocking(move || StreamWorker::new(&model, &language, quality))
@@ -277,53 +271,31 @@ pub async fn run<F: FnMut(CaptionText)>(
     let source = crate::caption::audio_input(opts, stop.clone())?;
     let mut audio = source.lock().await;
     let mut pending = std::collections::VecDeque::new();
+    // Low-latency video/movie caption pacing: push audio as soon as frames arrive
+    // without an artificial 80 ms holdback. Only send silence keepalive if audio
+    // stops arriving while active so VAD endpoints promptly.
     let mut ticker = tokio::time::interval(Duration::from_millis(20));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut sound = std::time::Instant::now();
     let mut warned = false;
     let mut submitted = 0usize;
     let mut processed = 0usize;
-    let clock = std::time::Instant::now();
+    let mut last_audio_at = std::time::Instant::now();
+    let chunk_size: usize = if is_gguf {
+        1280 // 80 ms for Nemotron
+    } else {
+        640 // 40 ms for Moonshine
+    };
     crate::caption::emit_status(
         app,
         "local",
         "active",
         false,
-        "Model local đang nhận audio liên tục trên máy, có chữ tạm theo lời nói; không dùng API.",
+        "Model local đang nhận audio liên tục trên máy (độ trễ thấp); không dùng API.",
     );
     loop {
         tokio::select! {
-            _ = ticker.tick() => {
-                if stop.load(Ordering::Acquire) { break; }
-                let count = due_samples(clock.elapsed(), submitted);
-                if count > 0 {
-                    ensure!(submitted.saturating_sub(processed) + count <= 16000 * 5,
-                        "Model local không theo kịp âm thanh: tồn đọng hơn 5 giây. Hãy giảm tải CPU hoặc chọn model khác.");
-                    let samples = (0..count).map(|_| pending.pop_front().unwrap_or(0.)).collect();
-                    worker.send(samples)?;
-                    submitted += count;
-                }
-                if !warned && sound.elapsed() > Duration::from_secs(10) {
-                    warned = true;
-                    crate::caption::emit_status(app, "local", "active", false,
-                        "Chưa nhận được tiếng từ loa/tai nghe trong 10 giây; kiểm tra thiết bị phát và âm lượng.");
-                }
-            },
-            input = audio.recv() => {
-                if stop.load(Ordering::Acquire) { break; }
-                let samples = input.context("Nguồn âm thanh đã dừng; hãy chọn lại loa/tai nghe")??;
-                ensure!(pending.len() + samples.len() <= 16000 * 5,
-                    "Audio local tồn đọng hơn 5 giây; CPU chưa theo kịp");
-                if samples.iter().any(|s| s.abs() > 0.002) {
-                    sound = std::time::Instant::now();
-                    if warned {
-                        warned = false;
-                        crate::caption::emit_status(app, "local", "active", false,
-                            "Đã nhận lại audio loa; đang chép local liên tục.");
-                    }
-                }
-                pending.extend(samples);
-            },
+            biased;
             notice = worker.output.recv() => match notice {
                 Some(Notice::Text(update)) => {
                     if !update.text.trim().is_empty() {
@@ -334,6 +306,56 @@ pub async fn run<F: FnMut(CaptionText)>(
                 Some(Notice::Error(error)) => anyhow::bail!(error),
                 None | Some(Notice::Closed) => anyhow::bail!("Model local worker dừng bất thường"),
                 _ => {}
+            },
+            input = audio.recv() => {
+                if stop.load(Ordering::Acquire) { break; }
+                let samples = input.context("Nguồn âm thanh đã dừng; hãy chọn lại loa/tai nghe")??;
+                last_audio_at = std::time::Instant::now();
+                if samples.iter().any(|s| s.abs() > 0.002) {
+                    sound = std::time::Instant::now();
+                    if warned {
+                        warned = false;
+                        crate::caption::emit_status(app, "local", "active", false,
+                            "Đã nhận lại audio loa; đang chép local liên tục.");
+                    }
+                }
+                pending.extend(samples);
+                // Drop-to-Live for weak PCs watching YouTube/movies: if CPU hiccups
+                // build a backlog > 500 ms, discard stale audio and jump straight back
+                // to live speech instead of lagging 3-5 seconds behind forever.
+                trim_stale_backlog(&mut pending, submitted.saturating_sub(processed));
+                while pending.len() >= chunk_size && submitted.saturating_sub(processed) < 16000 {
+                    let frame: Vec<f32> = pending.drain(..chunk_size).collect();
+                    let count = frame.len();
+                    worker.send(frame)?;
+                    submitted += count;
+                }
+                ensure!(
+                    submitted.saturating_sub(processed) <= 16000 * 5,
+                    "Model local không theo kịp âm thanh: tồn đọng hơn 5 giây. Hãy giảm tải CPU hoặc chọn model khác."
+                );
+            },
+            _ = ticker.tick() => {
+                if stop.load(Ordering::Acquire) { break; }
+                // Flush remaining tail or brief silence so VAD endpoints promptly
+                // when speech stops between scenes or YouTube pauses.
+                if !pending.is_empty() && submitted.saturating_sub(processed) < 16000 {
+                    let take = pending.len().min(chunk_size);
+                    let frame: Vec<f32> = pending.drain(..take).collect();
+                    let count = frame.len();
+                    worker.send(frame)?;
+                    submitted += count;
+                } else if last_audio_at.elapsed() >= Duration::from_millis(80)
+                    && submitted.saturating_sub(processed) < chunk_size
+                {
+                    worker.send(vec![0.0f32; 320])?;
+                    submitted += 320;
+                }
+                if !warned && sound.elapsed() > Duration::from_secs(10) {
+                    warned = true;
+                    crate::caption::emit_status(app, "local", "active", false,
+                        "Chưa nhận được tiếng từ loa/tai nghe trong 10 giây; kiểm tra thiết bị phát và âm lượng.");
+                }
             }
         }
     }
@@ -372,33 +394,69 @@ pub async fn run<F: FnMut(CaptionText)>(
     );
     Ok(())
 }
-fn due_samples(elapsed: Duration, submitted: usize) -> usize {
-    // Allow capture packets 80 ms to arrive. Never insert silence and then
-    // speed up the same clock again merely because a packet arrived late.
-    let target = (elapsed
-        .saturating_sub(Duration::from_millis(80))
-        .as_secs_f64()
-        * 16000.) as usize;
-    target.saturating_sub(submitted).min(640)
+/// Drop-to-Live backpressure for real-time video/movie captions on weak PCs:
+/// if queued audio or worker lag exceeds 500 ms (8000 samples), discard the
+/// oldest stale samples down to 120 ms (1920 samples) so captions immediately
+/// snap back to what is currently being spoken. Returns dropped sample count.
+fn trim_stale_backlog(pending: &mut std::collections::VecDeque<f32>, in_flight: usize) -> usize {
+    const MAX_BACKLOG_SAMPLES: usize = 8000; // 500 ms
+    const KEEP_LIVE_SAMPLES: usize = 1920; // 120 ms
+    if pending.len() + in_flight > MAX_BACKLOG_SAMPLES && pending.len() > KEEP_LIVE_SAMPLES {
+        let drop_count = pending.len() - KEEP_LIVE_SAMPLES;
+        pending.drain(..drop_count);
+        return drop_count;
+    }
+    0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn pacing_waits_for_capture_and_never_runs_ahead_of_wall_clock() {
-        assert_eq!(due_samples(Duration::from_millis(50), 0), 0);
-        assert_eq!(due_samples(Duration::from_millis(100), 0), 320);
-        assert_eq!(due_samples(Duration::from_millis(100), 320), 0);
-        assert_eq!(due_samples(Duration::from_millis(200), 320), 640);
-        assert_eq!(due_samples(Duration::from_millis(200), 1920), 0);
+    fn drop_to_live_sheds_stale_audio_and_preserves_latest_live_window() {
+        let mut q: std::collections::VecDeque<f32> = (0..12000).map(|i| i as f32).collect();
+        let dropped = trim_stale_backlog(&mut q, 0);
+        assert_eq!(dropped, 12000 - 1920);
+        assert_eq!(q.len(), 1920);
+        // Kept the newest samples, not the oldest stale ones.
+        assert_eq!(*q.front().unwrap(), (12000 - 1920) as f32);
+        assert_eq!(*q.back().unwrap(), 11999.0);
+
+        // Under 500 ms total backlog: keep everything intact.
+        let mut small: std::collections::VecDeque<f32> = vec![0.1; 4000].into();
+        assert_eq!(trim_stale_backlog(&mut small, 1000), 0);
+        assert_eq!(small.len(), 4000);
+
+        // High worker in-flight lag triggers trim on pending buffer too.
+        let mut lagged: std::collections::VecDeque<f32> = vec![0.2; 3200].into();
+        let d2 = trim_stale_backlog(&mut lagged, 6400);
+        assert_eq!(d2, 3200 - 1920);
+        assert_eq!(lagged.len(), 1920);
+    }
+    #[test]
+    fn live_worker_chunk_bytes_minimize_latency_without_hurting_file_mode() {
+        assert_eq!(worker_chunk_bytes(Path::new("live-models/vi"), false), 1280); // 40 ms
+        assert_eq!(worker_chunk_bytes(Path::new("nemotron-3.5-q8.gguf"), false), 2560); // 80 ms
+        assert_eq!(worker_chunk_bytes(Path::new("live-models/vi"), true), 5120); // 160 ms file mode
     }
 }
+
+fn worker_chunk_bytes(model: &Path, file_mode: bool) -> usize {
+    if file_mode {
+        5120 // 160 ms throughput-oriented chunk for offline file correction
+    } else if model.extension().is_some_and(|s| s == "gguf") {
+        2560 // 80 ms low-latency chunk for Nemotron live captions
+    } else {
+        1280 // 40 ms ultra-low-latency chunk for Moonshine live captions
+    }
+}
+
 /// Private binary-pipe worker entry. Reuses the model with a caption-only CPU profile.
-pub fn worker(
+pub fn worker_with_mode(
     model: &Path,
     language: &str,
     quality: crate::speech_quality::SpeechQuality,
+    file_mode: bool,
 ) -> Result<()> {
     let mut decoder = crate::live::CaptionDecoder::captions_with_quality(model, language, quality)?;
     let mut input = std::io::stdin().lock();
@@ -407,9 +465,9 @@ pub fn worker(
     output.flush()?;
     let mut previous = String::new();
     let mut processed = 0usize;
+    let chunk_bytes = worker_chunk_bytes(model, file_mode);
+    let mut bytes = vec![0u8; chunk_bytes];
     loop {
-        // Match the native CLI's 160 ms ingestion; the encoder retains its cache.
-        let mut bytes = [0u8; 5120];
         let mut used = 0;
         while used < bytes.len() {
             let count = input.read(&mut bytes[used..])?;

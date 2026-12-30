@@ -124,10 +124,15 @@ impl Decoder {
     pub fn with_quality(model: &Path, code: &str, quality: crate::speech_quality::SpeechQuality) -> Result<Self> {
         Self::with_right_context(model, code, 1, quality)
     }
-    /// Caption-only CPU profile: cache-aware 1120 ms chunks amortize encoder
-    /// dispatch. Existing meeting/offline callers keep their 160 ms profile.
+    /// Low-latency caption profile: avoids the 1120 ms lookahead (right_context=13)
+    /// that made YouTube/movie subtitles lag by >1.5s. Uses 160 ms chunks for
+    /// Fast/Balanced and 560 ms for Accurate while CPU thread caps protect weak PCs.
     pub fn captions_with_quality(model: &Path, code: &str, quality: crate::speech_quality::SpeechQuality) -> Result<Self> {
-        Self::with_right_context(model, code, 13, quality)
+        let right_context = match quality {
+            crate::speech_quality::SpeechQuality::Accurate => 6,
+            _ => 1,
+        };
+        Self::with_right_context(model, code, right_context, quality)
     }
     fn with_right_context(model: &Path, code: &str, right_context: i32, quality: crate::speech_quality::SpeechQuality) -> Result<Self> {
         anyhow::ensure!(

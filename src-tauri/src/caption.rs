@@ -1004,48 +1004,15 @@ impl Session {
             .lock()
             .unwrap()
             .append(pending.make_contiguous())?;
-        let mut ticker = tokio::time::interval(Duration::from_millis(50));
+        let mut ticker = tokio::time::interval(Duration::from_millis(30));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let standalone = self.opts.mode == "standalone";
         let mut last_sound = std::time::Instant::now();
         let mut warned = false;
         let mut sending = false;
         loop {
             tokio::select! {
                 biased;
-                _ = ticker.tick() => {
-                    if self.stop.load(Ordering::Acquire) || self.opts.meeting_stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire)) { break; }
-                    // Clock-paced audio, including silence. Never compress long pauses.
-                    // 50 ms micro-chunks, with bounded 2x catch-up after a delayed
-                    // tick. Consume queued audio before padding missing silence.
-                    let len=pending.len().clamp(800,1600);
-                    let mut samples = Vec::with_capacity(len);
-                    for _ in 0..len { samples.push(pending.pop_front().unwrap_or(0.)); }
-                    if samples.iter().any(|s: &f32| s.abs() > 0.0005) {
-                        last_sound = std::time::Instant::now();
-                        if warned { warned = false; emit_status(&self.app, provider, "sending", true, "Đã nhận lại âm thanh; đang gửi để tạo phụ đề."); }
-                    }
-                    send(&mut socket, self.opts.audio_message(&samples)).await?;
-                    // Keep five seconds of sent context plus all unsent audio for
-                    // the explicit alternative. Captions may repeat at handoff;
-                    // never silently discard the entire pending queue.
-                    self.opts.retry_audio.lock().unwrap().acknowledge(received.saturating_sub(pending.len()+16000*5));
-                    if !sending { sending = true; emit_status(&self.app, provider, "sending", true, "Đang gửi âm thanh hệ thống lên nhà cung cấp để tạo phụ đề."); }
-                    if !warned && last_sound.elapsed() > Duration::from_secs(10) {
-                        warned = true;
-                        emit_status(&self.app, provider, "sending", true, "Chưa nhận được tiếng từ loa/tai nghe trong 10 giây. Kiểm tra thiết bị phát, âm lượng hoặc trạng thái tạm dừng cuộc họp.");
-                    }
-                }
-                chunk = audio.recv() => match chunk {
-                    Some(Ok(samples)) => {
-                        ensure!(pending.len() + samples.len() <= 16000 * 30, "Âm thanh tồn đọng quá 30 giây; hãy bật lại phụ đề");
-                        self.opts.retry_audio.lock().unwrap().append(&samples)?;
-                        received+=samples.len();
-                        pending.extend(samples);
-                    }
-                    Some(Err(e)) => return Err(e),
-                    None if self.stop.load(Ordering::Acquire) || self.opts.meeting_stop.as_ref().is_some_and(|s|s.load(Ordering::Acquire)) => break,
-                    None => bail!("Nguồn âm thanh đã dừng; hãy chọn lại thiết bị phát và bật lại phụ đề"),
-                },
                 message = socket.next() => {
                     let message = message.context("Nhà cung cấp đóng phiên; hãy bật lại phụ đề")?
                         .map_err(|_| anyhow::anyhow!("Kết nối AI bị gián đoạn; kiểm tra mạng"))?;
@@ -1060,6 +1027,59 @@ impl Session {
                     let events = match provider { "soniox" => if self.opts.translate { soniox.push(&value)? } else { soniox.push_source(&value)? }, "openai" => openai.push(&value)?, _ => gemini.push(&value)? };
                     for e in events { self.publish(e); }
                     if value["finished"] == true || value["type"] == "session.closed" { bail!("Nhà cung cấp đã kết thúc phiên; hãy bật lại phụ đề"); }
+                }
+                chunk = audio.recv() => match chunk {
+                    Some(Ok(samples)) => {
+                        if standalone && pending.len() + samples.len() > 16000 * 2 {
+                            // Standalone video/movie watching: drop stale backlog down to
+                            // 200 ms so network hiccups never leave captions lagging behind.
+                            let keep = 3200usize;
+                            if pending.len() > keep {
+                                let drop_n = pending.len() - keep;
+                                pending.drain(..drop_n);
+                            }
+                        } else {
+                            ensure!(pending.len() + samples.len() <= 16000 * 30, "Âm thanh tồn đọng quá 30 giây; hãy bật lại phụ đề");
+                        }
+                        self.opts.retry_audio.lock().unwrap().append(&samples)?;
+                        received+=samples.len();
+                        pending.extend(samples);
+                        // Immediate flush when >= 40 ms (640 samples) is ready to cut
+                        // WebSocket send jitter on YouTube/movie dialogue.
+                        if pending.len() >= 640 {
+                            let len = pending.len().min(1600);
+                            let mut batch = Vec::with_capacity(len);
+                            for _ in 0..len { batch.push(pending.pop_front().unwrap_or(0.)); }
+                            if batch.iter().any(|s: &f32| s.abs() > 0.0005) {
+                                last_sound = std::time::Instant::now();
+                                if warned { warned = false; emit_status(&self.app, provider, "sending", true, "Đã nhận lại âm thanh; đang gửi để tạo phụ đề."); }
+                            }
+                            send(&mut socket, self.opts.audio_message(&batch)).await?;
+                            self.opts.retry_audio.lock().unwrap().acknowledge(received.saturating_sub(pending.len()+16000*5));
+                            if !sending { sending = true; emit_status(&self.app, provider, "sending", true, "Đang gửi âm thanh hệ thống lên nhà cung cấp để tạo phụ đề."); }
+                        }
+                    }
+                    Some(Err(e)) => return Err(e),
+                    None if self.stop.load(Ordering::Acquire) || self.opts.meeting_stop.as_ref().is_some_and(|s|s.load(Ordering::Acquire)) => break,
+                    None => bail!("Nguồn âm thanh đã dừng; hãy chọn lại thiết bị phát và bật lại phụ đề"),
+                },
+                _ = ticker.tick() => {
+                    if self.stop.load(Ordering::Acquire) || self.opts.meeting_stop.as_ref().is_some_and(|s| s.load(Ordering::Acquire)) { break; }
+                    // Keep stream clocked during silence/short packets (30 ms = 480 samples).
+                    let len = if pending.is_empty() { 480 } else { pending.len().clamp(480, 1600) };
+                    let mut samples = Vec::with_capacity(len);
+                    for _ in 0..len { samples.push(pending.pop_front().unwrap_or(0.)); }
+                    if samples.iter().any(|s: &f32| s.abs() > 0.0005) {
+                        last_sound = std::time::Instant::now();
+                        if warned { warned = false; emit_status(&self.app, provider, "sending", true, "Đã nhận lại âm thanh; đang gửi để tạo phụ đề."); }
+                    }
+                    send(&mut socket, self.opts.audio_message(&samples)).await?;
+                    self.opts.retry_audio.lock().unwrap().acknowledge(received.saturating_sub(pending.len()+16000*5));
+                    if !sending { sending = true; emit_status(&self.app, provider, "sending", true, "Đang gửi âm thanh hệ thống lên nhà cung cấp để tạo phụ đề."); }
+                    if !warned && last_sound.elapsed() > Duration::from_secs(10) {
+                        warned = true;
+                        emit_status(&self.app, provider, "sending", true, "Chưa nhận được tiếng từ loa/tai nghe trong 10 giây. Kiểm tra thiết bị phát, âm lượng hoặc trạng thái tạm dừng cuộc họp.");
+                    }
                 }
             }
         }

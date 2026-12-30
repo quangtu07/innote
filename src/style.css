@@ -2947,6 +2947,147 @@ button.caption-on {
 :is(.preparing,.caption-page) .preset-launch select { min-height:38px; height:38px; }
 :is(.preparing,.caption-page) .preset-launch > button { min-height:38px; padding:0 14px; }
 :is(.preparing,.caption-page) .preset-launch p { grid-column:1/-1; order:4; line-height:1.5; }
+.settings-section > label {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--ink);
+}
+.video-sync-card {
+  padding: 20px 22px !important;
+  margin-top: 20px !important;
+  margin-bottom: 24px !important;
+  background: var(--paper);
+  border: 1px solid var(--line) !important;
+  border-radius: 12px;
+}
+.video-sync-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.video-sync-title {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+.video-sync-title h2 {
+  margin: 0 0 6px;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.video-sync-title p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--muted);
+}
+.video-sync-now {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-top: 14px;
+  padding: 10px 14px;
+  background: #f3faf6;
+  border: 1px solid #cce7da;
+  border-radius: 8px;
+  font-size: 13px;
+  color: #172d29;
+}
+.video-sync-now span {
+  font-size: 12px;
+  color: #2f5c4e;
+}
+.video-sync-controls {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.video-sync-toggle {
+  display: inline-flex !important;
+  flex-direction: row !important;
+  align-items: center !important;
+  justify-content: flex-start !important;
+  align-self: flex-start !important;
+  margin: 0 !important;
+  width: fit-content !important;
+  gap: 9px !important;
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--ink);
+  cursor: pointer;
+}
+.video-sync-muted {
+  font-style: normal;
+  font-weight: 400;
+  font-size: 12px;
+  color: var(--muted);
+}
+.video-sync-selects {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+.video-sync-selects > label {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--muted);
+}
+.video-sync-selects select {
+  width: 100%;
+  height: 40px;
+}
+.video-sync-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 12px 18px;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.video-sync-footer .button {
+  min-height: 40px;
+}
+.video-sync-guide {
+  flex: 1 1 260px;
+  font-size: 12.5px;
+  color: var(--muted);
+  padding-top: 8px;
+}
+.video-sync-guide summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--green);
+}
+.video-sync-guide ol {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  line-height: 1.7;
+}
+.video-sync-guide code {
+  background: #eef3ef;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 12px;
+  color: var(--ink);
+}
+@media (max-width: 1050px) {
+  .video-sync-selects { grid-template-columns: minmax(0, 1fr); }
+}
 .caption-page .caption-setup { padding:16px 20px; margin:0; }
 .caption-page .caption-intent { padding-bottom:12px; margin-bottom:16px; }
 .caption-page .caption-intent p { font-size:12px; line-height:1.6; margin-top:6px; }

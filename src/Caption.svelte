@@ -5,7 +5,7 @@
   import { PhysicalPosition, PhysicalSize } from "@tauri-apps/api/dpi";
   import { invoke } from "@tauri-apps/api/core";
   import { CaptionPresentation } from "./lib/caption-presentation";
-  import { CaptionPager, fitCaptionPage } from "./lib/caption-pages";
+  import { CaptionPager, fitCaptionPage, fitCaptionTail } from "./lib/caption-pages";
 
   interface CaptionTextEvent {
     text: string;
@@ -46,16 +46,88 @@
   let disposed = false;
   let textRevision=0;
   let statusRevision=0;
+  // Zero-reflow Canvas 2D text measurer: avoids 6-10x forced synchronous DOM
+  // layout reflows per incoming word while watching video on weak CPUs.
+  const measureCanvas = typeof document !== "undefined" ? document.createElement("canvas") : null;
+  const measureCtx = measureCanvas?.getContext("2d") ?? null;
+  interface TextMetricsCache {
+    width: number;
+    height: number;
+    mainFont: string;
+    mainLineHeight: number;
+    origFont: string;
+    origLineHeight: number;
+  }
+  let metricsCache: TextMetricsCache | null = null;
+  function invalidateMetrics() {
+    metricsCache = null;
+  }
+  function getMetrics(): TextMetricsCache | null {
+    if (!captionLines || !textProbe || !originalProbe) return null;
+    const width = captionLines.clientWidth;
+    const height = captionLines.clientHeight;
+    if (metricsCache && metricsCache.width === width && metricsCache.height === height) {
+      return metricsCache;
+    }
+    const ms = getComputedStyle(textProbe);
+    const os = getComputedStyle(originalProbe);
+    metricsCache = {
+      width,
+      height,
+      mainFont: `${ms.fontWeight} ${ms.fontSize} ${ms.fontFamily}`,
+      mainLineHeight: parseFloat(ms.lineHeight) || parseFloat(ms.fontSize) * 1.45,
+      origFont: `${os.fontWeight} ${os.fontSize} ${os.fontFamily}`,
+      origLineHeight: parseFloat(os.lineHeight) || parseFloat(os.fontSize) * 1.4,
+    };
+    return metricsCache;
+  }
+  function estimateHeightCanvas(value: string, font: string, lineHeight: number, maxWidth: number): number {
+    if (!measureCtx || !value) return 0;
+    const safeWidth = Math.max(20, maxWidth - 2);
+    measureCtx.font = font;
+    // Fast path: single line fit
+    if (measureCtx.measureText(value).width <= safeWidth) return lineHeight;
+    let lines = 1;
+    let currentWidth = 0;
+    const tokens = value.split(/(\s+)/);
+    for (const token of tokens) {
+      if (!token) continue;
+      const w = measureCtx.measureText(token).width;
+      if (currentWidth + w <= safeWidth) {
+        currentWidth += w;
+      } else if (/^\s+$/.test(token)) {
+        // Trailing whitespace wraps cleanly onto next line
+        lines += 1;
+        currentWidth = 0;
+      } else if (w <= safeWidth) {
+        lines += 1;
+        currentWidth = w;
+      } else {
+        // Long word / CJK chunk: wrap by code point
+        for (const ch of Array.from(token)) {
+          const cw = measureCtx.measureText(ch).width;
+          if (currentWidth + cw > safeWidth && currentWidth > 0) {
+            lines += 1;
+            currentWidth = cw;
+          } else {
+            currentWidth += cw;
+          }
+        }
+      }
+    }
+    return lines * lineHeight;
+  }
   async function updateCaption(payload: CaptionTextEvent) {
     presentation.push({...payload,original:payload.original??""});
     await applyPresentation();
   }
   async function applyPresentation(force=false) {
+    if (force) invalidateMetrics();
     const cue=presentation.view(style.showOriginal);
     const nextMode=presentation.isTranslating();
     isTranslating=nextMode;
     hasOriginal=style.showOriginal&&!!cue.original;
-    pager.set(cue.text,style.showOriginal?cue.original:"");
+    pager.set(cue.text,style.showOriginal?cue.original:"",Date.now(),cue.final_);
     await renderPage();
   }
   async function renderPage() {
@@ -63,18 +135,59 @@
     clearTimeout(pageTimer);
     await tick();
     if(disposed||revision!==layoutRevision||!captionLines||!textProbe||!originalProbe)return;
-    const height=captionLines.clientHeight,width=captionLines.clientWidth;
-    for(const probe of [textProbe,originalProbe])probe.style.width=`${width}px`;
-    const originalLineHeight=parseFloat(getComputedStyle(originalProbe).lineHeight);
-    const mainLineHeight=parseFloat(getComputedStyle(textProbe).lineHeight);
-    const originalHeight=hasOriginal && height>=originalLineHeight+mainLineHeight+12
-      ? Math.max(originalLineHeight+2,Math.min(height*.38,originalLineHeight*2+2)) : 0;
-    const targetHeight=Math.max(0,height-originalHeight-(originalHeight?8:0)-2);
-    const fit=(probe:HTMLDivElement,budget:number)=>(value:string,start:number)=>fitCaptionPage(value,start,part=>{
-      probe.textContent=part;
-      return probe.getBoundingClientRect().height<=budget;
-    });
-    const page=pager.layout(fit(textProbe,targetHeight),originalHeight?fit(originalProbe,originalHeight-2):(value)=>({text:"",end:value.length}));
+    const m = getMetrics();
+    if (!m) return;
+    const { height, width, origLineHeight: originalLineHeight, mainLineHeight } = m;
+    const maxOriginalBudget = hasOriginal && height >= originalLineHeight + mainLineHeight + 8
+      ? Math.min(
+          Math.max(originalLineHeight + 2, Math.min(height * 0.42, originalLineHeight * 2 + 2)),
+          Math.max(0, height - mainLineHeight - 10),
+        )
+      : 0;
+    // Measure actual height needed by the original line (e.g. 1 line = ~23px)
+    // instead of reserving a fixed 38% block that steals vertical space from
+    // the translated subtitle and prematurely splits 2-line cues onto Page 2.
+    const cueView = presentation.view(style.showOriginal);
+    const origActualHeight =
+      maxOriginalBudget && cueView.original
+        ? Math.min(
+            maxOriginalBudget,
+            Math.max(
+              originalLineHeight,
+              measureCtx
+                ? estimateHeightCanvas(cueView.original, m.origFont, originalLineHeight, width)
+                : originalLineHeight,
+            ),
+          )
+        : 0;
+    const originalHeight = origActualHeight > 0 ? origActualHeight + 2 : 0;
+    const targetHeight = Math.max(0, height - originalHeight - (originalHeight ? 6 : 0) - 2);
+    const fitsCanvas = (font: string, lh: number, budget: number) => (part: string) =>
+      estimateHeightCanvas(part, font, lh, width) <= budget;
+    const fitsDom = (probe: HTMLDivElement, budget: number) => {
+      probe.style.width = `${width}px`;
+      return (part: string) => {
+        probe.textContent = part;
+        return probe.getBoundingClientRect().height <= budget;
+      };
+    };
+    const mainFits = measureCtx
+      ? fitsCanvas(m.mainFont, mainLineHeight, targetHeight)
+      : fitsDom(textProbe, targetHeight);
+    const origFits = originalHeight
+      ? (measureCtx
+          ? fitsCanvas(m.origFont, originalLineHeight, originalHeight - 2)
+          : fitsDom(originalProbe, originalHeight - 2))
+      : null;
+    const fitMain = (value: string, start: number) => fitCaptionPage(value, start, mainFits);
+    const fitOrig = origFits
+      ? (value: string, start: number) => fitCaptionPage(value, start, origFits)
+      : (value: string) => ({ text: "", end: value.length });
+    const tailMain = (value: string) => fitCaptionTail(value, mainFits);
+    const tailOrig = origFits
+      ? (value: string) => fitCaptionTail(value, origFits)
+      : () => ({ text: "", start: 0 });
+    const page=pager.layout(fitMain, fitOrig, Date.now(), tailMain, tailOrig);
     text=page.text;original=page.original;
     if(page.delay!==null)pageTimer=setTimeout(()=>{pager.advance();void renderPage();},page.delay);
   }
@@ -199,12 +312,17 @@
       }),
     );
     track(listen<boolean>("caption-mode",({payload})=>{textRevision++;presentation.setMode(payload);void applyPresentation();}));
+    track(listen<boolean>("video-sync-bilingual", ({ payload }) => {
+      style = { ...style, showOriginal: Boolean(payload) };
+      try { localStorage.setItem(CAPTION_STYLE_KEY, JSON.stringify(style)); } catch { /* ignore */ }
+      void applyPresentation(true);
+    }));
     track(listen("caption-style", syncStyle));
     const syncStorage = (event: StorageEvent) => {
       if (event.key === CAPTION_STYLE_KEY) syncStyle();
     };
     window.addEventListener("storage", syncStorage);
-    const relayout=()=>void renderPage();
+    const relayout=()=>{invalidateMetrics();void renderPage();};
     window.addEventListener("resize",relayout);
     const initialTextRevision=textRevision,initialStatusRevision=statusRevision;
     void invoke<{ status: CaptionStatusEvent; caption: CaptionTextEvent; translating?:boolean; paired?:CaptionTextEvent|null }>(
@@ -213,7 +331,8 @@
       .then((s) => {
         if (!disposed) {
           if(statusRevision===initialStatusRevision)status = s.status;
-          if (textRevision===initialTextRevision && statusRevision===initialStatusRevision && (s.status.sending || s.status.state === "stopping" || s.status.state === "active")) {presentation.restore(s);void applyPresentation();}
+          const activeStatus = statusRevision === initialStatusRevision ? s.status : status;
+          if (textRevision===initialTextRevision && (activeStatus.sending || activeStatus.state === "stopping" || activeStatus.state === "active")) {presentation.restore(s);void applyPresentation();}
         }
       })
       .catch(() => {});
@@ -227,9 +346,15 @@
       }
     })();
     if (saved && saved.x !== undefined && saved.y !== undefined) {
-      void appWindow.setPosition(new PhysicalPosition(saved.x, saved.y));
-      if (saved.w && saved.h)
-        void appWindow.setSize(new PhysicalSize(saved.w, saved.h));
+      const dpr = window.devicePixelRatio || 1;
+      const w = Math.max(Math.round(180 * dpr), saved.w || Math.round(640 * dpr));
+      const h = Math.max(Math.round(90 * dpr), saved.h || Math.round(130 * dpr));
+      const maxX = Math.max(0, Math.round(screen.availWidth * dpr) - w);
+      const maxY = Math.max(0, Math.round(screen.availHeight * dpr) - h);
+      const clampedX = Math.min(Math.max(0, Math.round(saved.x)), maxX);
+      const clampedY = Math.min(Math.max(0, Math.round(saved.y)), maxY);
+      void appWindow.setSize(new PhysicalSize(w, h));
+      void appWindow.setPosition(new PhysicalPosition(clampedX, clampedY));
     }
     track(
       appWindow.onMoved((event) => {
@@ -268,8 +393,8 @@
   <div class="caption-lines" bind:this={captionLines}>
     {#if style.showOriginal && original.trim()}<div class="caption-original" bind:this={originalLine}>{original}</div>{/if}
     {#if text}<div class="caption-text" bind:this={translatedLine}>{text}</div>{/if}
-    {#if !text && !original && style.showOriginal && isTranslating}<div class="caption-placeholder">Đang chờ cặp bản gốc và bản dịch…</div>
-    {:else if !text && !original && !status.sending}<div class="caption-placeholder">Kéo dòng chữ này để đặt vị trí phụ đề</div>{/if}
+    {#if !text && !original && style.showOriginal && isTranslating && status.state === "idle"}<div class="caption-placeholder">Đang chờ cặp bản gốc và bản dịch…</div>
+    {:else if !text && !original && status.state === "idle"}<div class="caption-placeholder">Kéo dòng chữ này để đặt vị trí phụ đề</div>{/if}
   </div>
   <div class="caption-probe-target caption-probe" aria-hidden="true" bind:this={textProbe}></div>
   <div class="caption-probe-original caption-probe" aria-hidden="true" bind:this={originalProbe}></div>
@@ -278,12 +403,12 @@
   {/each}
 </div>
 <style>
-  .caption-root { width: 100vw; height: 100vh; padding: 12px 20px; border-radius: 12px; cursor: grab; touch-action: none; box-sizing: border-box; overflow: hidden; user-select: none; --display-font-size: min(var(--font-size), max(12px, calc((100vh - 20px) / 2.5))); }
-  .caption-root.bilingual { --display-font-size: min(var(--font-size), max(12px, calc((100vh - 32px) / 3.3))); }
-  .caption-lines { height: 100%; min-height: 0; display: flex; flex-direction: column; justify-content: flex-end; gap: 8px; pointer-events: none; overflow: hidden; }
+  .caption-root { width: 100vw; height: 100vh; padding: 10px 20px; border-radius: 12px; cursor: grab; touch-action: none; box-sizing: border-box; overflow: hidden; user-select: none; --display-font-size: min(var(--font-size), max(12px, calc((100vh - 20px) / 2.5))); }
+  .caption-root.bilingual { --display-font-size: min(var(--font-size), max(12px, calc((100vh - 24px) / 3.3))); }
+  .caption-lines { height: 100%; min-height: 0; display: flex; flex-direction: column; justify-content: flex-end; gap: 6px; pointer-events: none; overflow: hidden; }
   .caption-root:active { cursor: grabbing; }
-  .caption-text, .caption-placeholder, .caption-probe-target { min-height: 0; flex-shrink: 0; color: var(--text-color); font-size: var(--display-font-size); line-height: 1.45; font-weight: 600; overflow: hidden; overflow-wrap: anywhere; text-shadow: -1px -1px 1px #101c17, 1px -1px 1px #101c17, -1px 1px 1px #101c17, 1px 1px 1px #101c17, 0 2px 4px #101c17; scrollbar-width: none; }
-  .caption-original, .caption-probe-original { min-height: 0; flex-shrink: 0; font-size: max(12px, calc(var(--display-font-size) * .75)); line-height: 1.4; color: var(--text-color); overflow: hidden; scrollbar-width: none; overflow-wrap: anywhere; text-shadow: 0 1px 2px #101c17, 1px 0 2px #101c17, -1px 0 2px #101c17; }
+  .caption-text, .caption-placeholder, .caption-probe-target { min-height: 0; flex-shrink: 0; color: var(--text-color); font-size: var(--display-font-size); line-height: 1.32; font-weight: 600; overflow: hidden; overflow-wrap: anywhere; text-shadow: -1px -1px 1px #101c17, 1px -1px 1px #101c17, -1px 1px 1px #101c17, 1px 1px 1px #101c17, 0 2px 4px #101c17; scrollbar-width: none; }
+  .caption-original, .caption-probe-original { min-height: 0; flex-shrink: 0; font-size: max(12px, calc(var(--display-font-size) * .72)); line-height: 1.28; color: var(--text-color); opacity: 0.92; overflow: hidden; scrollbar-width: none; overflow-wrap: anywhere; text-shadow: 0 1px 2px #101c17, 1px 0 2px #101c17, -1px 0 2px #101c17; }
   .caption-probe { position: fixed; left: -20000px; top: 0; height: auto; max-height: none; visibility: hidden; pointer-events: none; }
   .resize { position: absolute; width: 20px; height: 20px; z-index: 1; right: 0; bottom: 0; touch-action: none; cursor: nwse-resize; }
   .resize.west { left: 0; right: auto; cursor: nesw-resize; }

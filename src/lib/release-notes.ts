@@ -313,4 +313,30 @@ releaseNotes["0.8.11"]={
     {title:"切换设备不结束会议",detail:"录音时可更换扬声器/耳机或麦克风。设备被拔出时会提示，并在可能时自动切换到可用设备；之前的音频和转录仍会保留。"},
   ]},
 };
-export const previewReleaseVersion = "0.8.11";
+releaseNotes["0.8.12"]={
+  vi:{title:"Có gì mới trong Innote?",subtitle:"Nhẹ hơn cho máy yếu, phụ đề YouTube & phim 0ms có tự dịch.",close:"Đóng thông báo cập nhật",done:"Đã hiểu",once:"Chỉ tự động hiện một lần cho phiên bản này.",items:[
+    {title:"Tối ưu mặc định cho máy yếu",detail:"Tự động giới hạn luồng CPU, hạ mức ưu tiên tác vụ nền, bỏ hẳn vòng lặp hỏi trạng thái liên tục và cắt độ trễ hiển thị phụ đề cục bộ mà không cần chỉnh chế độ thủ công."},
+    {title:"Phụ đề YouTube & web phim độ trễ 0ms",detail:"Cài tiện ích trình duyệt kèm sẵn (Chrome/Edge) để đồng bộ phụ đề gốc từ YouTube, Netflix, Bilibili, Coursera, Udemy sang Innote hoàn toàn nội bộ (0% CPU nhận dạng giọng nói)."},
+    {title:"Tự dịch miễn phí & bật song ngữ ngay trên Extension",detail:"Chọn chế độ Tự dịch miễn phí (YouTube 0đ), Dịch mượt bằng AI (có cache khi tua lại) hoặc Chỉ lời gốc, đổi ngôn ngữ dịch và bật/tắt song ngữ ngay giữa video không cần tải lại."},
+    {title:"Tự chuyển sang nghe loa khi video không có sub",detail:"Nếu video không có phụ đề gốc, Innote tự chuyển sang nghe âm thanh hệ thống (độ trễ thấp, tự bỏ trễ nếu máy bận) và tự trả lại chế độ 0ms khi bạn sang video có sub."},
+  ]},
+  en:{title:"What’s new in Innote?",subtitle:"Lighter on modest PCs, plus 0ms auto-translated YouTube & video captions.",close:"Close update notes",done:"Got it",once:"Shown automatically once for this version.",items:[
+    {title:"Lightweight by default for weak PCs",detail:"Automatically caps CPU threads, lowers background worker priority, removes idle polling loops and slashes local caption latency with zero manual performance toggles."},
+    {title:"0ms YouTube & streaming video captions",detail:"Use the bundled Chrome/Edge extension to sync native subtitles from YouTube, Netflix, Bilibili, Coursera and Udemy directly to Innote locally with 0% ASR CPU usage."},
+    {title:"Free auto-translate & bilingual toggle in the Extension",detail:"Switch between Free YouTube translation (0 API key), contextual AI translation with seek-back caching, or Original captions, plus change language and bilingual display mid-video without reloading."},
+    {title:"Automatic loopback fallback when captions are missing",detail:"When a video has no native subtitles, Innote automatically falls back to low-latency system audio capture and seamlessly hands back to 0ms sync on the next subtitled video."},
+  ]},
+  ko:{title:"Innote의 새로운 기능",subtitle:"저사양 PC에서 더 가볍고, YouTube·영상 0ms 자동 번역 자막을 지원합니다.",close:"업데이트 안내 닫기",done:"확인",once:"이 버전에서 한 번만 자동으로 표시됩니다.",items:[
+    {title:"저사양 PC 기본 최적화",detail:"별도 성능 설정 없이 CPU 스레드 수와 백그라운드 우선순위를 자동 조절하고 유휴 폴링을 제거해 로컬 자막 지연 시간을 크게 줄였습니다."},
+    {title:"YouTube 및 웹 영상 0ms 자막 동기화",detail:"내장 Chrome/Edge 확장 프로그램으로 YouTube, Netflix, Bilibili, Coursera, Udemy의 자막을 기기 내부에서 0ms로 동기화하며 음성 인식 CPU를 쓰지 않습니다."},
+    {title:"확장 프로그램에서 무료 자동 번역 및 이중 언어 전환",detail:"YouTube 무료 자동 번역, 문맥 기반 AI 번역(되감기 캐시 지원), 원문 표시와 번역 언어 및 이중 언어 표시를 영상 새로고침 없이 바로 전환하세요."},
+    {title:"자막 없는 영상 자동 오디오 전환",detail:"기본 자막이 없는 영상에서는 저지연 시스템 오디오 인식으로 자동 전환하고, 자막이 있는 다음 영상으로 이동하면 다시 0ms 동기화로 복귀합니다."},
+  ]},
+  zh:{title:"Innote 更新了什么？",subtitle:"低配电脑默认更轻快，新增 YouTube 与视频 0ms 自动翻译字幕。",close:"关闭更新说明",done:"知道了",once:"此版本仅自动显示一次。",items:[
+    {title:"面向低配电脑的默认轻量化",detail:"无需手动切换模式，自动限制 CPU 线程、降低后台任务优先级、移除空闲轮询并大幅降低本地字幕延迟。"},
+    {title:"YouTube 与视频网站 0ms 同步字幕",detail:"安装随附的 Chrome/Edge 扩展，将 YouTube、Netflix、Bilibili、Coursera、Udemy 等字幕在本地 0ms 同步到 Innote，不占用语音识别 CPU。"},
+    {title:"扩展内直接切换免费翻译与双语显示",detail:"支持 YouTube 免费自动翻译、AI 上下文翻译（回看自动复用缓存）与仅显示原文，播放中随时切换目标语言和双语模式无需刷新。"},
+    {title:"无字幕视频自动回退到系统音频",detail:"遇到没有原生字幕的视频时自动切换低延迟系统音频识别，切回有字幕视频后自动恢复 0ms 同步并释放 CPU。"},
+  ]},
+};
+export const previewReleaseVersion = "0.8.12";

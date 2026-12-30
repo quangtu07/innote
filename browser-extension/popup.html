@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <title>Innote Phụ đề 0ms</title>
+    <style>
+      body {
+        margin: 0;
+        padding: 14px 16px;
+        width: 304px;
+        font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+        background: #f7f9f8;
+        color: #172d29;
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 10px;
+      }
+      h1 {
+        margin: 0;
+        font-size: 15px;
+        font-weight: 600;
+        color: #172d29;
+      }
+      .pill {
+        font-size: 11px;
+        font-weight: 600;
+        padding: 3px 9px;
+        border-radius: 999px;
+        background: #e6eeea;
+        color: #3a574f;
+        white-space: nowrap;
+      }
+      .pill.ok {
+        background: #e6f4ee;
+        color: #146b56;
+      }
+      .pill.fallback {
+        background: #fcebd2;
+        color: #8a4f06;
+      }
+      .card {
+        background: #ffffff;
+        border: 1px solid #e1e8e4;
+        border-radius: 10px;
+        padding: 10px 12px;
+        font-size: 12px;
+        line-height: 1.5;
+        margin-bottom: 10px;
+      }
+      .row {
+        display: flex;
+        justify-content: space-between;
+        gap: 8px;
+        margin: 4px 0;
+      }
+      .muted {
+        color: #52645f;
+      }
+      .title {
+        font-weight: 600;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        max-width: 185px;
+      }
+      .field {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+        margin-bottom: 9px;
+      }
+      .field:last-child {
+        margin-bottom: 0;
+      }
+      .field label {
+        font-size: 11.5px;
+        font-weight: 600;
+        color: #465b55;
+      }
+      select {
+        width: 100%;
+        height: 34px;
+        padding: 0 10px;
+        font: inherit;
+        font-size: 12.5px;
+        color: #172d29;
+        background: #ffffff;
+        border: 1px solid #cad8cf;
+        border-radius: 8px;
+        outline: none;
+      }
+      select:focus {
+        border-color: #146b56;
+      }
+      .hint {
+        margin: 6px 0 0;
+        font-size: 11px;
+        line-height: 1.45;
+        color: #52645f;
+      }
+      .hint.warn {
+        color: #8a4f06;
+      }
+      .toggle {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-top: 8px;
+        font-size: 12.5px;
+        cursor: pointer;
+        user-select: none;
+      }
+      .inline-toggle {
+        margin-top: 4px;
+        font-size: 12px;
+        color: #2f4741;
+      }
+      input[type="checkbox"] {
+        accent-color: #146b56;
+        width: 16px;
+        height: 16px;
+        margin: 0;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="header">
+      <h1>Innote Phụ đề 0ms</h1>
+      <span id="badge" class="pill">Chưa kết nối</span>
+    </div>
+    <div class="card">
+      <div class="row">
+        <span class="muted">Ứng dụng Innote</span>
+        <span id="conn">Đang chờ mở Innote…</span>
+      </div>
+      <div class="row">
+        <span class="muted">Video</span>
+        <span id="video" class="title">—</span>
+      </div>
+      <div class="row">
+        <span class="muted">Phụ đề</span>
+        <span id="cues">0 dòng</span>
+      </div>
+    </div>
+    <div class="card">
+      <div class="field">
+        <label for="translationMode">Chế độ dịch phụ đề</label>
+        <select id="translationMode">
+          <option value="free">Tự dịch miễn phí (YouTube · 0đ)</option>
+          <option value="ai">Dịch mượt bằng AI (trong Innote)</option>
+          <option value="off">Chỉ hiện lời gốc (không dịch)</option>
+        </select>
+      </div>
+      <div class="field" id="langRow">
+        <label for="targetLanguage">Ngôn ngữ dịch</label>
+        <select id="targetLanguage">
+          <option value="vi">Tiếng Việt</option>
+          <option value="en">English</option>
+          <option value="ko">한국어 (Tiếng Hàn)</option>
+          <option value="zh">中文（简体）(Tiếng Trung)</option>
+          <option value="ja">日本語 (Tiếng Nhật)</option>
+        </select>
+      </div>
+      <label class="toggle inline-toggle" id="bilingualRow">
+        <input id="showOriginal" type="checkbox" />
+        Hiện song ngữ (kèm lời gốc)
+      </label>
+      <p id="modeHint" class="hint">
+        Đổi ngôn ngữ có hiệu lực ngay lập tức mà không cần tải lại video.
+      </p>
+    </div>
+    <label class="toggle">
+      <input id="enabled" type="checkbox" checked />
+      Bật đồng bộ phụ đề 0ms sang Innote
+    </label>
+    <script src="popup.js"></script>
+  </body>
+</html>

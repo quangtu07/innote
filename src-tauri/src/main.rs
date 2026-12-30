@@ -4,6 +4,7 @@ mod caption;
 mod caption_window;
 mod config;
 mod correction;
+mod cpu;
 mod diarization;
 mod engine;
 mod fallback;
@@ -30,6 +31,7 @@ mod speaker;
 mod storage;
 mod storage_paths;
 mod types;
+mod video_sync;
 
 use anyhow::{Context, Result};
 use std::{
@@ -60,6 +62,8 @@ struct May {
     verified_ai: Arc<Mutex<std::collections::HashMap<String, std::time::Instant>>>,
     corrections: Arc<Mutex<std::collections::HashMap<String, Arc<correction::Control>>>>,
     speaker_jobs: Arc<Mutex<std::collections::HashMap<String, Arc<SpeakerJob>>>>,
+    video_sync: video_sync::VideoSyncHub,
+    video_sync_stop: Arc<AtomicBool>,
 }
 struct SpeakerJob {
     cancel: Arc<AtomicBool>,
@@ -988,11 +992,7 @@ fn stream_preview_from(
         .arg(start.to_string())
         .arg(selected_model)
         .arg(session.speech_quality.as_str());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
+    cpu::configure_worker(&mut command, false);
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -2112,6 +2112,7 @@ fn stop_caption(app: tauri::AppHandle, may: State<May>) -> std::result::Result<(
         .map(|s| s.provider)
         .unwrap_or_else(|| "soniox".into());
     may.caption_stop_now();
+    may.video_sync.reset_emitted();
     if shared {
         caption::emit_status(
             &app,
@@ -2144,6 +2145,60 @@ fn caption_window_visible(app: tauri::AppHandle) -> bool {
 #[tauri::command]
 async fn hide_caption_window(app: tauri::AppHandle) -> std::result::Result<(), String> {
     caption_window::hide(app).await.map_err(err)
+}
+#[tauri::command]
+fn video_sync_status(may: State<May>) -> video_sync::VideoSyncStatus {
+    may.video_sync.status()
+}
+#[tauri::command]
+fn set_video_sync_config(
+    may: State<May>,
+    mut config: video_sync::VideoSyncConfig,
+) -> std::result::Result<video_sync::VideoSyncStatus, String> {
+    let chat_profiles: Vec<config::AiProfile> = may
+        .profiles
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| matches!(p.provider.as_str(), "openai" | "deepseek" | "gemini" | "groq" | "openai-compatible"))
+        .cloned()
+        .collect();
+    config.ai_available = !chat_profiles.is_empty();
+    let chosen = config
+        .profile_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .and_then(|id| chat_profiles.iter().find(|p| p.id == id))
+        .or_else(|| chat_profiles.first());
+    if let Some(profile) = chosen {
+        config.profile_id = Some(profile.id.clone());
+        config.provider = profile.provider.clone();
+        config.base_url = profile.base_url.clone();
+        config.api_key = profile.key.clone();
+        if config.model.trim().is_empty() {
+            config.model = llm::default_model(&config.provider)
+                .unwrap_or("gpt-4o-mini")
+                .into();
+        }
+    }
+    Ok(may.video_sync.set_config(config))
+}
+#[tauri::command]
+fn open_extension_folder(app: tauri::AppHandle) -> std::result::Result<(), String> {
+    let candidates = [
+        app.path().resource_dir().ok().map(|p| p.join("browser-extension")),
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("browser-extension"))),
+        Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../browser-extension")),
+    ];
+    let dir = candidates
+        .into_iter()
+        .flatten()
+        .find(|p| p.join("manifest.json").is_file())
+        .ok_or_else(|| "Không tìm thấy thư mục tiện ích trình duyệt (browser-extension)".to_string())?;
+    Command::new("explorer.exe").arg(dir).spawn().map_err(err)?;
+    Ok(())
 }
 #[tauri::command]
 async fn close_caption_window(app: tauri::AppHandle) -> std::result::Result<(), String> {
@@ -2600,6 +2655,47 @@ fn run_speaker_job(
                 intervals: Vec::new(),
                 audio_hash: String::new(),
                 model: String::new(),
+            });
+            let _ = app.emit(
+                "speaker-analysis",
+                serde_json::json!({
+                    "job_id": analysis_id, "session_id": id, "phase": "source_done",
+                    "source": source, "completed_sources": index + 1, "total_sources": total
+                }),
+            );
+            continue;
+        }
+        // Fast path for weak PCs: microphone channel is almost always 1 local
+        // speaker ("Bạn"), so run direct PCM energy-VAD instead of copying WAV
+        // and executing the 28 MB neural speaker-embedding model.
+        if source == "microphone" && num_speakers.is_none_or(|n| n <= 1) {
+            let (status, error, intervals, audio_hash) =
+                match diarization::analyze_single_speaker_pcm(&pcm) {
+                    Ok((_, hash, intervals)) if intervals.is_empty() => {
+                        ("empty".to_string(), None, intervals, hash)
+                    }
+                    Ok((_, hash, intervals)) => ("ready".to_string(), None, intervals, hash),
+                    Err(e) => {
+                        let size = std::fs::metadata(&pcm).map(|m| m.len()).unwrap_or(0);
+                        (
+                            if size == 0 {
+                                "empty".into()
+                            } else {
+                                "error".into()
+                            },
+                            Some(e.to_string()),
+                            Vec::new(),
+                            String::new(),
+                        )
+                    }
+                };
+            inputs.push(speaker::SourceInput {
+                source: source.clone(),
+                status,
+                error,
+                intervals,
+                audio_hash,
+                model: "mic-vad-local · 1 người".into(),
             });
             let _ = app.emit(
                 "speaker-analysis",
@@ -3314,6 +3410,8 @@ mod controller_tests {
             verified_ai: Arc::new(Mutex::new(std::collections::HashMap::new())),
             corrections: Arc::new(Mutex::new(std::collections::HashMap::new())),
             speaker_jobs: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            video_sync: video_sync::VideoSyncHub::new(),
+            video_sync_stop: Arc::new(AtomicBool::new(false)),
         }
     }
     #[test]
@@ -3572,7 +3670,8 @@ fn main() {
         return;
     }
     if args.get(1).map(String::as_str) == Some("--caption-stream-worker") {
-        if args.get(5).map(String::as_str) == Some("file-correction") {
+        let file_mode = args.get(5).map(String::as_str) == Some("file-correction");
+        if file_mode {
             if let Err(error) = correction::limit_local_cpu() {
                 println!("{}", serde_json::json!({"error":error.to_string()}));
                 return;
@@ -3580,10 +3679,11 @@ fn main() {
         }
         let result = speech_quality::SpeechQuality::parse(args.get(4).map(String::as_str))
             .and_then(|quality| {
-                local_stream_caption::worker(
+                local_stream_caption::worker_with_mode(
                     std::path::Path::new(args.get(2).map(String::as_str).unwrap_or("")),
                     args.get(3).map(String::as_str).unwrap_or("multi"),
                     quality,
+                    file_mode,
                 )
             });
         if let Err(error) = result {
@@ -3733,6 +3833,91 @@ fn main() {
         }
         return;
     }
+    if args.get(1).map(String::as_str) == Some("--video-sync-server") {
+        let port = args
+            .get(2)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let mock_llm = args.get(3).cloned();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let hub = video_sync::VideoSyncHub::new();
+        if let Some(base_url) = mock_llm.filter(|s| !s.is_empty()) {
+            hub.set_config(video_sync::VideoSyncConfig {
+                enabled: true,
+                translate: true,
+                translation_mode: "ai".into(),
+                target_language: "vi".into(),
+                profile_id: Some("cli".into()),
+                model: "mock-fast".into(),
+                auto_fallback: true,
+                provider: "openai-compatible".into(),
+                base_url,
+                api_key: String::new(),
+                ai_available: true,
+            });
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_stdin = stop.clone();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
+            stop_stdin.store(true, Ordering::Release);
+        });
+        let exit_code = rt.block_on(async move {
+            let addr = match hub
+                .start_on(port, stop.clone(), move |ev| {
+                    let payload = match ev {
+                        video_sync::SyncEvent::Caption { text, translating } => serde_json::json!({
+                            "event": "caption",
+                            "text": text.text,
+                            "original": text.original,
+                            "final_": text.final_,
+                            "translating": translating,
+                            "ts_ms": std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis())
+                                .unwrap_or(0)
+                        }),
+                        video_sync::SyncEvent::Status(s) => serde_json::json!({
+                            "event": "status",
+                            "status": s
+                        }),
+                        video_sync::SyncEvent::FallbackRequested { video_id, title } => {
+                            serde_json::json!({
+                                "event": "fallback",
+                                "videoId": video_id,
+                                "title": title
+                            })
+                        }
+                        video_sync::SyncEvent::ShowOriginal(show) => serde_json::json!({
+                            "event": "bilingual",
+                            "showOriginal": show
+                        }),
+                        video_sync::SyncEvent::Clear => serde_json::json!({"event": "clear"}),
+                    };
+                    println!("{payload}");
+                    let _ = std::io::stdout().flush();
+                })
+                .await
+            {
+                Ok(addr) => addr,
+                Err(e) => {
+                    println!("{}", serde_json::json!({"error": e.to_string()}));
+                    return 1;
+                }
+            };
+            println!("{}", serde_json::json!({"ready": true, "port": addr.port()}));
+            let _ = std::io::stdout().flush();
+            while !stop.load(Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            0
+        });
+        std::process::exit(exit_code);
+    }
     if args.get(1).map(String::as_str) == Some("--transcribe-test") {
         let result = (|| -> Result<WorkerResult> {
             let model = args
@@ -3783,6 +3968,8 @@ fn main() {
         verified_ai: Arc::new(Mutex::new(std::collections::HashMap::new())),
         corrections: Arc::new(Mutex::new(std::collections::HashMap::new())),
         speaker_jobs: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        video_sync: video_sync::VideoSyncHub::new(),
+        video_sync_stop: Arc::new(AtomicBool::new(false)),
     };
     match may.lock_libraries() {
         Ok(()) => {if let Err(e)=storage::recover_where(&may.root,|id|may.ensure_library(id).is_ok()) {eprintln!("Recovery: {e:#}");}}
@@ -3812,6 +3999,24 @@ fn main() {
         // once, preserving compatibility with versions stored before 0.9.
         let mut profiles = config::load(&may.root);
         profiles = config::migrate_legacy(&may.root, profiles, &soniox, &llm);
+        if let Some(chat) = profiles.iter().find(|p| {
+            matches!(
+                p.provider.as_str(),
+                "openai" | "deepseek" | "gemini" | "groq" | "openai-compatible"
+            )
+        }) {
+            let model = llm::default_model(&chat.provider)
+                .unwrap_or("gpt-4o-mini")
+                .into();
+            may.video_sync.update_ai_credentials(
+                Some(chat.id.clone()),
+                chat.provider.clone(),
+                chat.base_url.clone(),
+                chat.key.clone(),
+                model,
+                true,
+            );
+        }
         *may.profiles.lock().unwrap() = profiles;
     }
     tauri::Builder::default()
@@ -3825,6 +4030,101 @@ fn main() {
                 Ok(())
             })();
             if initialized.is_err(){eprintln!("Chưa khởi tạo được nơi lưu mặc định; có thể chọn nơi khác trong Cài đặt");}
+            // Start Tier B local 0ms browser-sync WebSocket bridge (127.0.0.1:47831).
+            let bridge_app = app.handle().clone();
+            let bridge_hub = state.video_sync.clone();
+            let bridge_stop = state.video_sync_stop.clone();
+            let auto_shown = Arc::new(AtomicBool::new(false));
+            tauri::async_runtime::spawn(async move {
+                let emit_app = bridge_app.clone();
+                let _ = bridge_hub
+                    .start_on(video_sync::DEFAULT_PORT, bridge_stop, move |ev| {
+                        let may = emit_app.state::<May>();
+                        match ev {
+                            video_sync::SyncEvent::Caption { text, translating } => {
+                                if may.caption_running() || may.current().is_some() {
+                                    may.video_sync.reset_emitted();
+                                    return;
+                                }
+                                if caption::snapshot().status.state != "active" {
+                                    caption::emit_status(
+                                        &emit_app,
+                                        "video-sync",
+                                        "active",
+                                        false,
+                                        "Đang đồng bộ phụ đề 0ms từ trình duyệt.",
+                                    );
+                                }
+                                caption::set_translation_mode(&emit_app, translating);
+                                caption::emit_text(&emit_app, text.clone());
+                                if !auto_shown.swap(true, Ordering::AcqRel) {
+                                    let win_app = emit_app.clone();
+                                    tauri::async_runtime::spawn(async move {
+                                        if caption_window::show(win_app.clone()).await.is_ok() {
+                                            // Newly-created WebView may finish loading after the
+                                            // first cue was emitted; re-push the latest snapshot
+                                            // once it's ready so the first subtitle appears instantly.
+                                            tokio::time::sleep(std::time::Duration::from_millis(450)).await;
+                                            let snap = caption::snapshot();
+                                            if !snap.caption.text.trim().is_empty() {
+                                                let _ = win_app.emit(
+                                                    "caption-text",
+                                                    serde_json::json!({
+                                                        "text": snap.caption.text,
+                                                        "original": snap.caption.original,
+                                                        "final_": snap.caption.final_,
+                                                        "translating": snap.translating
+                                                    }),
+                                                );
+                                            }
+                                        }
+                                    });
+                                }
+                            }
+                            video_sync::SyncEvent::Status(status) => {
+                                if !status.connected || status.mode != "sync" {
+                                    auto_shown.store(false, Ordering::Release);
+                                }
+                                if status.connected
+                                    && status.mode == "sync"
+                                    && !may.caption_running()
+                                    && caption::snapshot().status.state != "active"
+                                {
+                                    caption::emit_status(
+                                        &emit_app,
+                                        "video-sync",
+                                        "active",
+                                        false,
+                                        "Đang đồng bộ phụ đề 0ms từ trình duyệt.",
+                                    );
+                                }
+                                let _ = emit_app.emit("video-sync-status", &status);
+                            }
+                            video_sync::SyncEvent::FallbackRequested { video_id, title } => {
+                                let _ = emit_app.emit(
+                                    "video-sync-fallback",
+                                    serde_json::json!({"videoId": video_id, "title": title}),
+                                );
+                            }
+                            video_sync::SyncEvent::ShowOriginal(show) => {
+                                let _ = emit_app.emit("video-sync-bilingual", show);
+                            }
+                            video_sync::SyncEvent::Clear => {
+                                auto_shown.store(false, Ordering::Release);
+                                if !may.caption_running() {
+                                    caption::emit_status(
+                                        &emit_app,
+                                        "video-sync",
+                                        "idle",
+                                        false,
+                                        "Đã dừng đồng bộ phụ đề trình duyệt.",
+                                    );
+                                }
+                            }
+                        }
+                    })
+                    .await;
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -3849,6 +4149,9 @@ fn main() {
             caption_window_visible,
             hide_caption_window,
             close_caption_window,
+            video_sync_status,
+            set_video_sync_config,
+            open_extension_folder,
             correct_transcript,
             cancel_correction,
             summarize_transcript,
@@ -3910,6 +4213,7 @@ fn main() {
                     api.prevent_close();
                     let _ = window.emit("close-blocked", ());
                 } else {
+                    state.video_sync_stop.store(true, Ordering::Release);
                     state.caption_stop_now();
                     // Do not synchronously destroy another native WebView from
                     // this window's close callback. Let the main window close,

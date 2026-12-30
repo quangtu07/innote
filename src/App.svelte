@@ -323,6 +323,18 @@
   $: captionLocalReady = captionProfileId !== "__local__" || data.models.some(m=>m.id===captionModel&&m.installed);
   let captionProfileId = "";
   let captionModel = "";
+  $: if (
+    !captionProfileId &&
+    !captionTranslate &&
+    data.models.some((m) => m.id.startsWith("moonshine-") && m.installed)
+  ) {
+    const candidates = captionModels("__local__", aiProfiles, false, captionSourceLang);
+    const installed = candidates.find((id) => data.models.some((m) => m.id === id && m.installed));
+    if (installed) {
+      captionProfileId = "__local__";
+      captionModel = installed;
+    }
+  }
   let captionRunning = false;
   const hadPreviousInstallation=!!(localStorage.getItem("may.ui_locale") || localStorage.getItem("may.preferences"));
   let captionStateReady=false;
@@ -1828,12 +1840,35 @@
     }
     let alive = true;
     let unlisten: (() => void)[] = [];
+    let refreshCoalesce: ReturnType<typeof setTimeout> | undefined;
+    const scheduleRefresh = (delayMs = 140) => {
+      if (!alive || document.hidden) return;
+      if (refreshCoalesce) return;
+      refreshCoalesce = setTimeout(() => {
+        refreshCoalesce = undefined;
+        if (alive && !document.hidden) void refresh();
+      }, delayMs);
+    };
+    const onVisibilityChange = () => {
+      if (!document.hidden && alive) void refresh();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
     void refresh();
     const updateTimer = setTimeout(() => {
       if (desktop) void checkForUpdate();
     }, 5000);
+    // Weak-PC optimization: avoid hammering SQLite/IPC every 1.3s while idle or
+    // minimized behind YouTube/movies. Rely on `session-changed` events and only
+    // run a light periodic sync while actively recording/correcting & visible.
     const timer = setInterval(async () => {
-      await refresh();
+      if (document.hidden) return;
+      const busySession =
+        !!data.active_id ||
+        (data.corrections?.length ?? 0) > 0 ||
+        backgroundJobs.length > 0;
+      if (busySession) {
+        await refresh();
+      }
       if (
         meeting &&
         !audioUrl &&
@@ -1845,9 +1880,17 @@
           /* Keep the transcript usable if audio is unavailable. */
         }
       }
-    }, 1300);
+    }, 2500);
     if (desktop) {
+      void invoke<typeof videoSync>("video_sync_status")
+        .then((s) => {
+          if (alive && s) videoSync = s;
+        })
+        .catch(() => {});
       Promise.all([
+        listen<string>("session-changed", () => {
+          scheduleRefresh(120);
+        }),
         listen<{
           id: string;
           audit_epoch_unix_ms?: number;
@@ -1954,6 +1997,65 @@
           error = e.payload;
         }),
         listen<{
+          running: boolean;
+          port: number;
+          connected: boolean;
+          mode: string;
+          videoId: string;
+          videoTitle: string;
+          sourceLang: string;
+          cueCount: number;
+          translatedCount: number;
+          translate: boolean;
+          translationMode?: string;
+          aiAvailable?: boolean;
+          targetLanguage: string;
+          profileId?: string | null;
+          model: string;
+          autoFallback: boolean;
+          enabled: boolean;
+          lastError?: string | null;
+        }>("video-sync-status", (e) => {
+          videoSync = e.payload;
+          if (e.payload.translationMode) {
+            videoSyncTranslate = e.payload.translationMode === "ai";
+          }
+          if (e.payload.targetLanguage) {
+            videoSyncTargetLang = e.payload.targetLanguage;
+          }
+          if (
+            videoSyncFallbackActive &&
+            e.payload.connected &&
+            e.payload.mode === "sync" &&
+            e.payload.cueCount > 0
+          ) {
+            videoSyncFallbackActive = false;
+            void invoke("stop_caption")
+              .then(() => {
+                captionRunning = false;
+                captionSending = false;
+              })
+              .catch(() => {});
+          }
+        }),
+        listen<{ videoId: string; title: string }>("video-sync-fallback", (e) => {
+          if (!captionRunning && !data.active_id && captionLocalReady) {
+            videoSyncFallbackActive = true;
+            notify(
+              e.payload.title
+                ? `Video "${e.payload.title}" không có phụ đề gốc — tự chuyển sang nghe loa.`
+                : "Video không có phụ đề gốc — tự chuyển sang nghe loa.",
+            );
+            void startCaptionSession("standalone", true);
+          }
+        }),
+        listen<boolean>("video-sync-bilingual", (e) => {
+          const next = { ...readCaptionStyle(), showOriginal: Boolean(e.payload) };
+          try { localStorage.setItem(CAPTION_STYLE_KEY, JSON.stringify(next)); } catch { /* ignore */ }
+          captionBilingual = next.showOriginal;
+          void emit("caption-style", {});
+        }),
+        listen<{
           job_id: string;
           session_id: string;
           phase: string;
@@ -2005,10 +2107,90 @@
     return () => {
       alive = false;
       clearTimeout(updateTimer);
+      clearTimeout(refreshCoalesce);
       clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       unlisten.forEach((fn) => fn());
     };
   });
+  // ---- Tier B: 0ms YouTube/Video browser extension sync ----
+  let videoSync: {
+    running: boolean;
+    port: number;
+    connected: boolean;
+    mode: string;
+    videoId: string;
+    videoTitle: string;
+    sourceLang: string;
+    cueCount: number;
+    translatedCount: number;
+    translate: boolean;
+    translationMode?: string;
+    aiAvailable?: boolean;
+    targetLanguage: string;
+    profileId?: string | null;
+    model: string;
+    autoFallback: boolean;
+    enabled: boolean;
+    lastError?: string | null;
+  } = {
+    running: false,
+    port: 47831,
+    connected: false,
+    mode: "idle",
+    videoId: "",
+    videoTitle: "",
+    sourceLang: "",
+    cueCount: 0,
+    translatedCount: 0,
+    translate: false,
+    translationMode: "free",
+    aiAvailable: false,
+    targetLanguage: "vi",
+    profileId: null,
+    model: "",
+    autoFallback: true,
+    enabled: true,
+    lastError: null,
+  };
+  let videoSyncTranslate = false;
+  let videoSyncTargetLang = "vi";
+  let videoSyncProfileId = "";
+  let videoSyncModel = "";
+  let videoSyncFallbackActive = false;
+  async function syncVideoBridgeConfig() {
+    if (!desktop) return;
+    try {
+      const chatList = chatProfiles(aiProfiles);
+      const chosenProfile =
+        videoSyncProfileId && chatList.some((p) => p.id === videoSyncProfileId)
+          ? videoSyncProfileId
+          : chatList[0]?.id ?? "";
+      const chosenModel =
+        videoSyncModel.trim() ||
+        (chosenProfile ? textModels(chosenProfile, aiProfiles)[0] ?? "" : "");
+      videoSync = await invoke<typeof videoSync>("set_video_sync_config", {
+        config: {
+          enabled: true,
+          translate: videoSyncTranslate && !!chosenProfile,
+          translationMode: videoSyncTranslate && !!chosenProfile ? "ai" : "free",
+          targetLanguage: videoSyncTargetLang,
+          profileId: chosenProfile || null,
+          model: chosenModel,
+          autoFallback: true,
+        },
+      });
+    } catch {
+      /* bridge optional in non-desktop tests */
+    }
+  }
+  async function openExtensionFolder() {
+    try {
+      await invoke("open_extension_folder");
+    } catch (e) {
+      error = String(e);
+    }
+  }
   // ---- AI profiles, task assignment and captions ----
   function profileOf(id: string | undefined, profiles: AiProfileSummary[]) {
     return profiles.find((p) => p.id === id);
@@ -2347,7 +2529,7 @@
       captionTesting = false;
     }
   }
-  async function startCaptionSession(mode: "meeting" | "standalone") {
+  async function startCaptionSession(mode: "meeting" | "standalone", fromVideoFallback = false) {
     if(mode==="standalone" && captionPresetPending){error="Mẫu phụ đề chưa được áp dụng. Hãy bấm Áp mẫu hoặc chọn Tùy chỉnh.";return;}
     captionFallbackMessage = "";
     const assign = taskAssigns[mode === "meeting" ? "meeting" : "captionsonly"];
@@ -2389,7 +2571,12 @@
           profileId,
         },
       });
+      if (fromVideoFallback && !videoSyncFallbackActive) {
+        await invoke("stop_caption").catch(() => {});
+        return;
+      }
       captionRunning = true;
+      videoSyncFallbackActive = fromVideoFallback;
       captionError = "";
       try {
         await showCaptionWindow();
@@ -2401,6 +2588,7 @@
     });
   }
   async function stopCaptionSession() {
+    videoSyncFallbackActive = false;
     await action(async () => {
       await invoke("stop_caption");
       // The stop command signals the worker; it can still be flushing the last
@@ -3161,7 +3349,6 @@
                 ></label
               >
             </div>
-            <SpeechQualityControl compact scope="Phụ đề" locale={uiLocale??"vi"} value={captionSpeechQuality} provider={captionQualityProvider} model={captionModel} disabled={busy || captionRunning || captionTesting} onchange={q=>chooseProcessingLevel(captionLevelKey,q)} />
             {#if captionTranslate && profileOf(captionProfileId,aiProfiles)?.provider === "groq"}<p class="test-error" role="status">Groq Whisper hiện chỉ chép lời gốc trong Innote. Hãy tắt Dịch sang để dùng model này. <button class="text-button" onclick={()=>{captionTranslate=false;markPresetCustom("captionsonly");}}>Chỉ chép lời gốc</button></p>{/if}
             {#if captionProfileId && !(captionTranslate && profileOf(captionProfileId,aiProfiles)?.provider === "groq") && !captionModels(captionProfileId,aiProfiles,captionTranslate,captionSourceLang).includes(captionModel)}<p class="test-error">Model đã chọn không phù hợp chế độ hoặc ngôn ngữ gốc. Moonshine có model riêng cho Việt/Anh; Nemotron hỗ trợ đa ngôn ngữ. Hãy chọn lại model.</p>{/if}
             {#if captionProfileId === "__local__" && !captionLocalReady}<p class="test-error" role="status">{captionModel.startsWith("moonshine-") ? tr.modelMissingBundled : "Model chưa tải: mở Mẫu cấu hình → Model chép lời để tải trước."}</p>{/if}
@@ -3223,6 +3410,100 @@
               </div>{/if}
           </div>
           {/if}
+          <section class="settings-section video-sync-card" aria-label="Đồng bộ phụ đề YouTube và video 0ms">
+            <div class="video-sync-head">
+              <div class="video-sync-title">
+                <h2>Phụ đề YouTube &amp; Video không độ trễ (0ms)</h2>
+                <p class="quality-hint">
+                  Đồng bộ trực tiếp phụ đề từ Chrome/Edge sang hộp phụ đề nổi của Innote ngay trên máy bạn — mượt trên máy yếu, không cần server. Nếu video không có phụ đề gốc, tự động chuyển sang nghe âm thanh loa bên trên.
+                </p>
+              </div>
+              <span
+                class="api-badge"
+                class:connected={videoSync.connected && videoSync.mode === "sync"}
+                class:configured={videoSync.connected && videoSync.mode !== "sync"}
+                class:missing={!videoSync.connected}
+              >
+                {videoSync.connected
+                  ? videoSync.mode === "sync"
+                    ? "Đang đồng bộ 0ms"
+                    : videoSync.mode === "fallback"
+                      ? "Tự chuyển nghe loa"
+                      : "Đã kết nối trình duyệt"
+                  : videoSync.running
+                    ? "Sẵn sàng kết nối trình duyệt"
+                    : "Chưa kết nối"}
+              </span>
+            </div>
+            {#if videoSync.connected && videoSync.videoTitle}
+              <div class="video-sync-now">
+                <strong>{videoSync.videoTitle}</strong>
+                <span>{videoSync.cueCount} dòng phụ đề{videoSync.translatedCount ? ` · đã dịch trước ${videoSync.translatedCount} dòng` : ""}</span>
+              </div>
+            {/if}
+            {#if videoSync.lastError}
+              <p class="test-error" role="alert">{videoSync.lastError}</p>
+            {/if}
+            <div class="video-sync-controls">
+              <label class="checkbox video-sync-toggle">
+                <input
+                  type="checkbox"
+                  aria-label="Dịch trước phụ đề YouTube 0ms"
+                  bind:checked={videoSyncTranslate}
+                  disabled={!chatProfiles(aiProfiles).length}
+                  onchange={() => void syncVideoBridgeConfig()}
+                />
+                <span>Dịch trước phụ đề video bằng AI{#if !chatProfiles(aiProfiles).length} <em class="video-sync-muted">(thêm cấu hình AI trong Cài đặt để bật)</em>{/if}</span>
+              </label>
+              {#if videoSyncTranslate && chatProfiles(aiProfiles).length}
+                <div class="video-sync-selects">
+                  <label>
+                    Dịch sang
+                    <select
+                      aria-label="Ngôn ngữ dịch phụ đề YouTube"
+                      bind:value={videoSyncTargetLang}
+                      onchange={() => void syncVideoBridgeConfig()}
+                    >
+                      <option value="vi">{tr.langVi}</option>
+                      <option value="en">{tr.langEn}</option>
+                      <option value="ko">{tr.langKo}</option>
+                      <option value="zh">{tr.langZh}</option>
+                      <option value="ja">日本語</option>
+                    </select>
+                  </label>
+                  <label>
+                    Cấu hình AI dịch
+                    <select
+                      aria-label="Cấu hình AI dịch phụ đề YouTube"
+                      value={videoSyncProfileId || chatProfiles(aiProfiles)[0]?.id || ""}
+                      onchange={(e) => {
+                        videoSyncProfileId = e.currentTarget.value;
+                        videoSyncModel = textModels(videoSyncProfileId, aiProfiles)[0] ?? "";
+                        void syncVideoBridgeConfig();
+                      }}
+                    >
+                      {#each chatProfiles(aiProfiles) as p}
+                        <option value={p.id}>{p.name} ({p.provider})</option>
+                      {/each}
+                    </select>
+                  </label>
+                </div>
+              {/if}
+            </div>
+            <div class="video-sync-footer">
+              <button class="button secondary" disabled={!desktop} onclick={() => void openExtensionFolder()}>
+                Mở thư mục tiện ích Chrome / Edge
+              </button>
+              <details class="video-sync-guide">
+                <summary>Hướng dẫn cài đặt nhanh (30 giây)</summary>
+                <ol>
+                  <li>Mở trang tiện ích: gõ <code>edge://extensions</code> (Edge) hoặc <code>chrome://extensions</code> (Chrome).</li>
+                  <li>Bật <strong>Chế độ nhà phát triển</strong> (<em>Developer mode</em>) ở góc màn hình.</li>
+                  <li>Bấm <strong>Tải tiện ích đã giải nén</strong> (<em>Load unpacked</em>) và chọn thư mục vừa mở.</li>
+                </ol>
+              </details>
+            </div>
+          </section>
           <section class="caption-inline-style" id="standalone-caption-style" aria-labelledby="standalone-caption-style-title">
             <h2 id="standalone-caption-style-title"><Settings size={16} /> Cài đặt chữ và hộp phụ đề</h2>
             <p class="quality-hint">Kiểu đang áp dụng cho phiên này. Dùng Lưu thành mẫu nếu muốn giữ các thay đổi trong một mẫu.</p>
@@ -3618,7 +3899,6 @@
                   {/if}
                 </div>
               {/if}
-              {#if transcribe}<SpeechQualityControl compact scope="Cuộc họp" locale={uiLocale??"vi"} value={meetingSpeechQuality} provider={provider} model={currentMeetingModel} disabled={busy} onchange={q=>chooseProcessingLevel(meetingLevelKey,q)} />{/if}
               {#if transcribe}<div class="meeting-caption-setup">
                 <h2>Phụ đề &amp; bản dịch</h2>
                 <div class="meeting-caption-switches"><label class="checkbox"><input type="checkbox" aria-label="Bật phụ đề khi bắt đầu cuộc họp" bind:checked={meetingCaptions} disabled={busy} /> Bật phụ đề khi bắt đầu cuộc họp</label>

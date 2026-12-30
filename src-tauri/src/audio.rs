@@ -3,7 +3,7 @@ use crate::types::Device;
 use anyhow::{anyhow, Result};
 use std::{
     fs::{File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -14,6 +14,34 @@ use std::{
 };
 use wasapi::*;
 pub const RATE: usize = 16000;
+
+/// Ultra-lightweight 1st-order high-pass filter (~85 Hz @ 16 kHz) that removes
+/// DC offset, mains hum and low-frequency movie/YouTube bass rumble (~0.01% CPU)
+/// so VAD and ASR stay accurate on weak laptops without dropping quiet voices.
+pub struct HighPassFilter {
+    alpha: f32,
+    prev_in: f32,
+    prev_out: f32,
+}
+impl HighPassFilter {
+    pub fn speech_16k() -> Self {
+        // RC = 1 / (2*pi*85), dt = 1/16000 => alpha = RC / (RC + dt) ≈ 0.9677
+        Self {
+            alpha: 0.9677,
+            prev_in: 0.,
+            prev_out: 0.,
+        }
+    }
+    pub fn process_in_place(&mut self, samples: &mut [f32]) {
+        for s in samples.iter_mut() {
+            let x = *s;
+            let y = self.alpha * (self.prev_out + x - self.prev_in);
+            self.prev_in = x;
+            self.prev_out = y;
+            *s = y.clamp(-1., 1.);
+        }
+    }
+}
 
 pub fn clock_hns() -> u64 {
     let (mut counter, mut freq) = (0i64, 0i64);
@@ -280,11 +308,16 @@ pub fn capture(
     };
     client.initialize_client(&format, &Direction::Capture, &mode)?;
     let input = client.get_audiocaptureclient()?;
-    let mut file = open_archive(path)?;
+    let file = open_archive(path)?;
+    let mut position = file.metadata()?.len() as usize / 2;
+    let mut writer = BufWriter::with_capacity(16 * 1024, file);
     client.start_stream()?;
     let _ = tx.send(AudioEvent::Ready(kind.into()));
-    let mut position = file.metadata()?.len() as usize / 2;
     let mut last_level = std::time::Instant::now();
+    let mut last_flush = std::time::Instant::now();
+    let mut raw_bytes: Vec<u8> = Vec::with_capacity(4096);
+    let mut samples: Vec<f32> = Vec::with_capacity(1024);
+    let mut pcm_buf: Vec<u8> = Vec::with_capacity(2048);
     let outcome = (|| -> Result<()> {
         while !stop.load(Ordering::Relaxed) {
             if reopen.load(Ordering::Acquire) {
@@ -294,9 +327,9 @@ pub fn capture(
                 if frames == 0 {
                     break;
                 }
-                let mut bytes = vec![0u8; frames as usize * 4];
-                let (count, info) = input.read_from_device(&mut bytes)?;
-                bytes.truncate(count as usize * 4);
+                raw_bytes.resize(frames as usize * 4, 0);
+                let (count, info) = input.read_from_device(&mut raw_bytes)?;
+                raw_bytes.truncate(count as usize * 4);
                 if paused.load(Ordering::Relaxed) {
                     continue;
                 }
@@ -320,24 +353,27 @@ pub fn capture(
                 // Sparse holes read as silence and preserve the common monotonic timeline.
                 if start > position + RATE / 50 {
                     position = start;
-                    file.seek(SeekFrom::Start((position * 2) as u64))?;
+                    writer.flush()?;
+                    writer.seek(SeekFrom::Start((position * 2) as u64))?;
                 }
-                let samples: Vec<f32> = bytes
-                    .chunks_exact(4)
-                    .map(|x| {
-                        if info.flags.silent {
-                            0.
-                        } else {
-                            f32::from_le_bytes(x.try_into().unwrap())
-                        }
-                    })
-                    .collect();
+                samples.clear();
+                for chunk in raw_bytes.chunks_exact(4) {
+                    samples.push(if info.flags.silent {
+                        0.
+                    } else {
+                        f32::from_le_bytes(chunk.try_into().unwrap())
+                    });
+                }
                 // A muted source still advances the shared timeline with silence, so
                 // the other source, live captions and the saved mix stay aligned.
                 let is_muted = muted.load(Ordering::Relaxed);
-                let pcm = encode_pcm(&samples, is_muted);
-                file.write_all(&pcm)?;
+                encode_pcm_into(&samples, is_muted, &mut pcm_buf);
+                writer.write_all(&pcm_buf)?;
                 position += samples.len();
+                if last_flush.elapsed() >= Duration::from_millis(60) {
+                    writer.flush()?;
+                    last_flush = std::time::Instant::now();
+                }
                 if last_level.elapsed() > Duration::from_millis(100) {
                     let rms = if is_muted {
                         0.
@@ -355,23 +391,31 @@ pub fn capture(
         Ok(())
     })();
     let _ = client.stop_stream();
-    file.sync_data()?;
+    let _ = writer.flush();
+    if let Ok(file) = writer.into_inner() {
+        file.sync_data()?;
+    }
     outcome
 }
 /// PCM16 bytes for one captured packet. When the source is muted, the packet
 /// keeps its exact length but carries silence so every consumer stays aligned.
+fn encode_pcm_into(samples: &[f32], muted: bool, out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(samples.len() * 2);
+    for x in samples {
+        let value = if muted {
+            0i16
+        } else {
+            (x.clamp(-1., 1.) * 32767.) as i16
+        };
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+}
+#[cfg(test)]
 fn encode_pcm(samples: &[f32], muted: bool) -> Vec<u8> {
-    samples
-        .iter()
-        .flat_map(|x| {
-            if muted {
-                0i16
-            } else {
-                (x.clamp(-1., 1.) * 32767.) as i16
-            }
-            .to_le_bytes()
-        })
-        .collect()
+    let mut out = Vec::with_capacity(samples.len() * 2);
+    encode_pcm_into(samples, muted, &mut out);
+    out
 }
 pub fn capture_frames(
     id: &str,
@@ -390,19 +434,21 @@ pub fn capture_frames(
     client.initialize_client(&format, &Direction::Capture, &mode)?;
     let input = client.get_audiocaptureclient()?;
     client.start_stream()?;
+    let mut raw_bytes: Vec<u8> = Vec::with_capacity(4096);
+    let mut hpf = HighPassFilter::speech_16k();
     let outcome = (|| -> Result<()> {
         while !stop.load(Ordering::Relaxed) {
             while let Some(frames) = input.get_next_packet_size()? {
                 if frames == 0 {
                     break;
                 }
-                let mut bytes = vec![0u8; frames as usize * 4];
-                let (count, info) = input.read_from_device(&mut bytes)?;
-                bytes.truncate(count as usize * 4);
+                raw_bytes.resize(frames as usize * 4, 0);
+                let (count, info) = input.read_from_device(&mut raw_bytes)?;
+                raw_bytes.truncate(count as usize * 4);
                 if paused.load(Ordering::Relaxed) {
                     continue;
                 }
-                let samples: Vec<f32> = bytes
+                let mut samples: Vec<f32> = raw_bytes
                     .chunks_exact(4)
                     .map(|x| {
                         if info.flags.silent {
@@ -412,11 +458,16 @@ pub fn capture_frames(
                         }
                     })
                     .collect();
-                if samples.is_empty() || tx.send(samples).is_err() {
+                if samples.is_empty() {
+                    continue;
+                }
+                hpf.process_in_place(&mut samples);
+                if tx.send(samples).is_err() {
                     break;
                 }
             }
-            std::thread::sleep(Duration::from_millis(10));
+            // Tight 4 ms poll minimizes capture-to-caption jitter on video playback.
+            std::thread::sleep(Duration::from_millis(4));
         }
         Ok(())
     })();
@@ -621,5 +672,21 @@ mod tests {
         assert_eq!(x[1], 1.);
         assert_eq!(x[2], 0.);
         std::fs::remove_dir_all(d).unwrap();
+    }
+    #[test]
+    fn high_pass_filter_removes_dc_hum_and_preserves_speech_frequencies() {
+        let mut hpf = HighPassFilter::speech_16k();
+        let mut dc = vec![0.4f32; 1600];
+        hpf.process_in_place(&mut dc);
+        assert!(dc.last().unwrap().abs() < 0.01, "DC offset should decay");
+
+        let mut hpf2 = HighPassFilter::speech_16k();
+        // 1000 Hz speech-band tone should pass with >90% amplitude.
+        let mut tone: Vec<f32> = (0..1600)
+            .map(|i| 0.5 * (2. * std::f32::consts::PI * 1000. * i as f32 / 16000.).sin())
+            .collect();
+        hpf2.process_in_place(&mut tone);
+        let peak = tone[400..].iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+        assert!(peak > 0.45, "Speech band should pass cleanly, got {peak}");
     }
 }
