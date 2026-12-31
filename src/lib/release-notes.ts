@@ -365,4 +365,30 @@ releaseNotes["0.8.13"]={
     {title:"扩展内直接切换免费翻译与双语",detail:"支持 YouTube 免费自动翻译、AI 上下文翻译（回看复用缓存）与仅原文，播放中随时切换语言和双语无需刷新。"},
   ]},
 };
-export const previewReleaseVersion = "0.8.13";
+releaseNotes["0.8.14"]={
+  vi:{title:"Có gì mới trong Innote?",subtitle:"Cập nhật không bao giờ kẹt file, máy yếu chạy mượt và phụ đề video 0ms.",close:"Đóng thông báo cập nhật",done:"Đã hiểu",once:"Chỉ tự động hiện một lần cho phiên bản này.",items:[
+    {title:"Cập nhật bền bỉ theo cơ chế đổi tên .old",detail:"Bộ cài tự tắt an toàn các tiến trình Innote mà không đụng vào chính bộ cài, chờ diệt virus nhả khóa tới 8 giây và tự động đổi tên file đang bị khóa sang .old (như Chrome/VS Code) để ghi bản mới không báo lỗi."},
+    {title:"Tối ưu mặc định cho máy yếu",detail:"Tự động giới hạn luồng CPU, hạ mức ưu tiên tác vụ nền, bỏ vòng lặp hỏi trạng thái khi rảnh và giảm độ trễ phụ đề cục bộ mà không cần chỉnh chế độ thủ công."},
+    {title:"Phụ đề YouTube & web phim 0ms",detail:"Đi kèm tiện ích Chrome/Edge đồng bộ phụ đề gốc từ YouTube, Netflix, Bilibili, Coursera, Udemy sang Innote hoàn toàn nội bộ (0% CPU nhận dạng giọng nói)."},
+    {title:"Tự dịch miễn phí & bật song ngữ trên Extension",detail:"Chọn Tự dịch miễn phí (YouTube 0đ), Dịch mượt bằng AI (có cache khi tua lại) hoặc Chỉ lời gốc, đổi ngôn ngữ dịch và bật/tắt song ngữ ngay giữa video."},
+  ]},
+  en:{title:"What’s new in Innote?",subtitle:"Lock-proof auto-updates, lighter weak-PC defaults and 0ms video captions.",close:"Close update notes",done:"Got it",once:"Shown automatically once for this version.",items:[
+    {title:"Lock-proof updates with NTFS rename fallback",detail:"The installer safely closes Innote workers without terminating itself, waits up to 8s for antivirus scan locks, and moves stubbornly locked binaries to .old (like Chrome/VS Code) so updates always succeed."},
+    {title:"Lightweight by default for weak PCs",detail:"Automatically caps CPU threads, lowers background worker priority, removes idle polling and slashes local caption latency with zero manual performance toggles."},
+    {title:"0ms YouTube & streaming video captions",detail:"Use the bundled Chrome/Edge extension to sync native subtitles from YouTube, Netflix, Bilibili, Coursera and Udemy locally to Innote with 0% ASR CPU usage."},
+    {title:"Free auto-translate & bilingual toggle in the Extension",detail:"Switch between Free YouTube translation, contextual AI translation with seek-back caching, or Original captions, plus change language and bilingual display mid-video."},
+  ]},
+  ko:{title:"Innote의 새로운 기능",subtitle:"파일 잠금 없는 안전한 자동 업데이트, 저사양 최적화 및 0ms 영상 자막.",close:"업데이트 안내 닫기",done:"확인",once:"이 버전에서 한 번만 자동으로 표시됩니다.",items:[
+    {title:"잠금 우회(.old 이동)로 끊김 없는 자동 업데이트",detail:"설치 프로그램이 자기 자신을 종료하지 않고 백그라운드 프로세스를 정리하며, 백신 스캔 잠금을 최대 8초 대기하고 잠긴 실행 파일은 .old로 이동해 오류 없이 덮어씁니다."},
+    {title:"저사양 PC 기본 최적화",detail:"별도 성능 설정 없이 CPU 스레드 수와 백그라운드 우선순위를 자동 조절하고 유휴 폴링을 제거해 로컬 자막 지연을 줄였습니다."},
+    {title:"YouTube 및 웹 영상 0ms 자막 동기화",detail:"내장 Chrome/Edge 확장으로 YouTube, Netflix, Bilibili, Coursera, Udemy 자막을 기기 내부에서 0ms로 동기화하며 음성 인식 CPU를 쓰지 않습니다."},
+    {title:"확장 프로그램 무료 자동 번역 및 이중 언어",detail:"YouTube 무료 자동 번역, 문맥 기반 AI 번역(되감기 캐시), 원문 표시와 번역 언어·이중 언어 표시를 재생 중 바로 전환하세요."},
+  ]},
+  zh:{title:"Innote 更新了什么？",subtitle:"不再受文件锁定阻断的自动更新、低配优化与 0ms 视频字幕。",close:"关闭更新说明",done:"知道了",once:"此版本仅自动显示一次。",items:[
+    {title:"自动绕过文件占用的安全更新机制",detail:"安装程序安全关闭 Innote 进程而不误杀自身，等待杀毒扫描释放锁最多 8 秒，并像 Chrome/VS Code 一样将仍被锁定的旧文件重命名为 .old，确保覆盖零报错。"},
+    {title:"低配电脑默认轻量化",detail:"无需手动切换模式，自动限制 CPU 线程、降低后台任务优先级、移除空闲轮询并大幅降低本地字幕延迟。"},
+    {title:"YouTube 与视频网站 0ms 同步字幕",detail:"随附 Chrome/Edge 扩展将 YouTube、Netflix、Bilibili、Coursera、Udemy 字幕在本地 0ms 同步到 Innote，不占用语音识别 CPU。"},
+    {title:"扩展内直接切换免费翻译与双语",detail:"支持 YouTube 免费自动翻译、AI 上下文翻译（回看复用缓存）与仅原文，播放中随时切换语言和双语无需刷新。"},
+  ]},
+};
+export const previewReleaseVersion = "0.8.14";
